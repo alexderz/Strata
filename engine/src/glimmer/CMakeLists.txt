@@ -626,6 +626,15 @@ if(STRATA_BUILD_TESTS)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
   add_test(NAME glimmer_planner_test COMMAND glimmer_planner_test)
+
+  add_executable(glimmer_spec_tree_cpu_test
+    tests/glimmer_spec_tree_cpu_test.cpp
+  )
+  target_include_directories(glimmer_spec_tree_cpu_test PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_spec_tree_cpu_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME glimmer_spec_tree_cpu_test COMMAND glimmer_spec_tree_cpu_test)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)

@@ -5646,7 +5646,9 @@ __global__ void k_verify_leviathan(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count]
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx) {
+    uint64_t seed, uint32_t step_idx,
+    const int32_t* __restrict__ tree_primary_slot = nullptr,
+    bool one_hot_linear = false) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     __shared__ float s_buf[8];
@@ -5666,15 +5668,26 @@ __global__ void k_verify_leviathan(
     __shared__ DraftCand s_wtop[8][64];
     __shared__ float s_prob[64];
 
-    const bool has_draft = (draft_ids != nullptr && cand_ids != nullptr &&
-                            cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
+    const bool tree_mode = (tree_primary_slot != nullptr);
+    const int tree_ds = tree_mode ? tree_primary_slot[row] : -1;
+    const bool one_hot_mode = tree_mode || one_hot_linear;
+    const bool has_draft = tree_mode
+                               ? (draft_ids != nullptr && tree_ds >= 0 && tree_ds < static_cast<int>(gridDim.x))
+                               : (one_hot_linear
+                                      ? (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1)
+                                      : (draft_ids != nullptr && cand_ids != nullptr &&
+                                         cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1));
+    const int32_t one_hot_tok = (one_hot_mode && has_draft)
+                                    ? draft_ids[tree_mode ? tree_ds : (row + 1)]
+                                    : -1;
     if (tid < 16) {
-        s_q_id[tid]  = has_draft ? cand_ids[row * 16 + tid].id : -1;
-        s_q_val[tid] = has_draft ? cand_q[row * 16 + tid]      : 0.0f;
+        s_q_id[tid]  = (!one_hot_mode && has_draft) ? cand_ids[row * 16 + tid].id : -1;
+        s_q_val[tid] = (!one_hot_mode && has_draft) ? cand_q[row * 16 + tid]      : 0.0f;
     }
 
     auto lookup_q = [&](int32_t tok) {
         if (!has_draft) return 0.0f;
+        if (one_hot_mode) return (tok == one_hot_tok) ? 1.0f : 0.0f;
         for (int j = 0; j < 16; ++j) if (s_q_id[j] == tok) return s_q_val[j];
         return 0.0f;
     };
@@ -5724,7 +5737,7 @@ __global__ void k_verify_leviathan(
             const float u_acc = u01_from_u32(r4.x);
             const float u_res = u01_from_u32(r4.y);
 
-            const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+            const int32_t x = has_draft ? (one_hot_mode ? one_hot_tok : draft_ids[row + 1]) : -1;
             const float q_x = has_draft ? lookup_q(x) : 0.0f;
             float p_x = 0.0f;
             if (has_draft && x >= 0 && x < vocab) {
@@ -5971,7 +5984,7 @@ __global__ void k_verify_leviathan(
     const float u_acc = u01_from_u32(r4.x);
     const float u_res = u01_from_u32(r4.y);
 
-    const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+    const int32_t x = has_draft ? (one_hot_mode ? one_hot_tok : draft_ids[row + 1]) : -1;
     const float q_x = has_draft ? lookup_q(x) : 0.0f;
     const float p_x = (has_draft && x >= 0 && x < vocab && is_kept(x, lr[x], cutoff, k_eq_id_lim))
         ? static_cast<float>(static_cast<double>(safe_logit_weight_f(lr[x], row_max, inv_temp)) * inv_z) : 0.0f;
@@ -6883,6 +6896,105 @@ inline void launch_dflash_selector_bellman15(
     }
 }
 
+// Zero-spill device suffix-grafting helper (bitmask-only, no local arrays -> STACK:0 LOCAL:0).
+// Invoked by warp 0 lane 0 only when d_suf_grafts != nullptr && max_grafts > 0.
+__device__ __forceinline__ void dflash_apply_tree_suffix_grafts_dev(
+    int32_t* __restrict__ t_tok,
+    int32_t* __restrict__ t_par,
+    int32_t* __restrict__ t_dep,
+    uint16_t* __restrict__ t_mask,
+    float* __restrict__ t_prob,
+    int vocab,
+    const TreeSuffixGrafts* __restrict__ d_suf_grafts) {
+    if (!d_suf_grafts || vocab <= 0) return;
+    int budget = d_suf_grafts->max_grafts;
+    if (budget <= 0) return;
+    if (budget > 3) budget = 3;
+    const int rlen = (d_suf_grafts->root_len < 0) ? 0 : ((d_suf_grafts->root_len > 4) ? 4 : d_suf_grafts->root_len);
+    const int nbr = (d_suf_grafts->n_branches < 0) ? 0 : ((d_suf_grafts->n_branches > 2) ? 2 : d_suf_grafts->n_branches);
+    if (rlen == 0 && nbr == 0) return;
+
+    uint16_t protected_mask = 1u;
+    auto try_chain = [&](int start_cur, const int32_t* toks, int len) {
+        if (start_cur < 0 || start_cur >= 16 || t_par[start_cur] == -2) return;
+        int cur = start_cur;
+        int idx = 0;
+        while (idx < len) {
+            const int32_t want = toks[idx];
+            if (want < 0 || want >= vocab) return;
+            int found = -1;
+            for (int v = cur + 1; v < 16; ++v) {
+                if (t_par[v] == cur && t_tok[v] == want) { found = v; break; }
+            }
+            if (found < 0) break;
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << found));
+            cur = found;
+            ++idx;
+        }
+        int valid_rem = 0;
+        while (idx + valid_rem < len && valid_rem < budget && t_dep[cur] + valid_rem < 15) {
+            const int32_t want = toks[idx + valid_rem];
+            if (want < 0 || want >= vocab) break;
+            ++valid_rem;
+        }
+        if (valid_rem <= 0) return;
+
+        uint16_t chosen_mask = 0u;
+        int picked = 0;
+        for (int s = 15; s > cur && picked < valid_rem; --s) {
+            if (((protected_mask >> s) & 1u) != 0u) continue;
+            bool ok = (t_par[s] == -2);
+            if (!ok && t_prob[s] < 0.35f) {
+                bool has_live_child = false;
+                for (int j = s + 1; j < 16; ++j) {
+                    if (t_par[j] == s && (((chosen_mask >> j) & 1u) == 0u)) {
+                        has_live_child = true;
+                        break;
+                    }
+                }
+                ok = !has_live_child;
+            }
+            if (ok) {
+                chosen_mask = static_cast<uint16_t>(chosen_mask | (uint16_t(1u) << s));
+                ++picked;
+            }
+        }
+        if (picked <= 0) return;
+
+        for (int s = cur + 1; s < 16 && idx < len && budget > 0; ++s) {
+            if (((chosen_mask >> s) & 1u) == 0u) continue;
+            const int32_t want = toks[idx];
+            t_tok[s] = want;
+            t_par[s] = cur;
+            t_dep[s] = t_dep[cur] + 1;
+            t_mask[s] = static_cast<uint16_t>(t_mask[cur] | (uint16_t(1u) << s));
+            t_prob[s] = 0.35f;
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << s));
+            cur = s;
+            ++idx;
+            --budget;
+        }
+    };
+
+    if (rlen > 0) {
+        try_chain(0, d_suf_grafts->root_toks, rlen);
+    }
+    for (int b = 0; b < nbr && budget > 0; ++b) {
+        const int32_t trig = d_suf_grafts->branch_packed[b * 6 + 0];
+        const int clen_raw = d_suf_grafts->branch_packed[b * 6 + 1];
+        const int clen = (clen_raw < 0) ? 0 : ((clen_raw > 4) ? 4 : clen_raw);
+        if (trig < 0 || trig >= vocab || clen <= 0) continue;
+        int d1 = -1;
+        for (int v = 1; v < 16; ++v) {
+            if (t_par[v] == 0 && t_tok[v] == trig) { d1 = v; break; }
+        }
+        if (d1 > 0) {
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << d1));
+            try_chain(d1, &d_suf_grafts->branch_packed[b * 6 + 2], clen);
+        }
+    }
+}
+
 // Probability-optimal best-first 16-node draft tree selector.
 // Launch: <<<1, 512, 0, stream>>>. Every prefix 0..W-1 is optimal for maximizing E[accepted].
 __global__ void __launch_bounds__(512, 1) k_dflash_tree_select16(
@@ -6900,7 +7012,9 @@ __global__ void __launch_bounds__(512, 1) k_dflash_tree_select16(
     float beta0, float beta_deep, float gamma,
     const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt = nullptr,
     const float* GLIMMER_PDL_RESTRICT row_alpha = nullptr,
-    float tau_ramp = 0.0f, float logz_power = 0.0f) {
+    float tau_ramp = 0.0f, float logz_power = 0.0f,
+    int32_t* GLIMMER_PDL_RESTRICT out_primary_slot = nullptr,
+    const TreeSuffixGrafts* __restrict__ d_suf_grafts = nullptr) {
     __shared__ int32_t s_id[15][16];
     __shared__ float s_unary[15][16];
     __shared__ uint8_t s_real[15][16];
@@ -7024,12 +7138,26 @@ __global__ void __launch_bounds__(512, 1) k_dflash_tree_select16(
         __syncthreads();
     }
 
+    if (d_suf_grafts != nullptr && warp == 0 && lane == 0) {
+        dflash_apply_tree_suffix_grafts_dev(t_tok, t_par, t_dep, t_mask, t_prob, vocab, d_suf_grafts);
+    }
+    __syncthreads();
+
     if (warp == 0 && lane < 16) {
         out_ids[lane] = t_tok[lane];
         out_parent[lane] = t_par[lane];
         out_depth[lane] = t_dep[lane];
         out_mask[lane] = t_mask[lane];
         out_prob[lane] = t_prob[lane];
+        if (out_primary_slot != nullptr) {
+            int32_t prim = -1;
+            if (t_par[lane] != -2) {
+                for (int v = lane + 1; v < 16; ++v) {
+                    if (t_par[v] == lane) { prim = v; break; }
+                }
+            }
+            out_primary_slot[lane] = prim;
+        }
     }
 }
 
@@ -7267,7 +7395,9 @@ __global__ void __launch_bounds__(512, 1) k_dflash_tree_select16_from_lattice(
     uint16_t* GLIMMER_PDL_RESTRICT out_mask,
     float* GLIMMER_PDL_RESTRICT out_prob,
     const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
-    int vocab, float gamma) {
+    int vocab, float gamma,
+    int32_t* GLIMMER_PDL_RESTRICT out_primary_slot = nullptr,
+    const TreeSuffixGrafts* __restrict__ d_suf_grafts = nullptr) {
     __shared__ int32_t s_id[15][16];
     __shared__ uint8_t s_real[15][16];
     __shared__ float s_p0[16];
@@ -7397,12 +7527,26 @@ __global__ void __launch_bounds__(512, 1) k_dflash_tree_select16_from_lattice(
         __syncthreads();
     }
 
+    if (d_suf_grafts != nullptr && warp == 0 && lane == 0) {
+        dflash_apply_tree_suffix_grafts_dev(t_tok, t_par, t_dep, t_mask, t_prob, vocab, d_suf_grafts);
+    }
+    __syncthreads();
+
     if (warp == 0 && lane < 16) {
         out_ids[lane] = t_tok[lane];
         out_parent[lane] = t_par[lane];
         out_depth[lane] = t_dep[lane];
         out_mask[lane] = t_mask[lane];
         out_prob[lane] = t_prob[lane];
+        if (out_primary_slot != nullptr) {
+            int32_t prim = -1;
+            if (t_par[lane] != -2) {
+                for (int v = lane + 1; v < 16; ++v) {
+                    if (t_par[v] == lane) { prim = v; break; }
+                }
+            }
+            out_primary_slot[lane] = prim;
+        }
     }
 }
 
@@ -7424,7 +7568,9 @@ inline void launch_dflash_tree_select16(
     float* prob_lattice = nullptr,
     const float* row_alpha = nullptr,
     float tau_ramp = 0.0f,
-    float logz_power = 0.0f) {
+    float logz_power = 0.0f,
+    int32_t* out_primary_slot = nullptr,
+    const TreeSuffixGrafts* d_suf_grafts = nullptr) {
     const float clamped = (tau < 0.1f) ? 0.1f : ((tau > 10.0f) ? 10.0f : tau);
     const float inv_tau = 1.0f / clamped;
     const float b0 = (beta0 < 0.0f) ? 0.0f : ((beta0 > 2.0f) ? 2.0f : beta0);
@@ -7438,11 +7584,12 @@ inline void launch_dflash_tree_select16(
                     b0, bd, prob_lattice, row_alpha, tr, lp);
         pdl::launch(k_dflash_tree_select16_from_lattice, dim3(1), dim3(512), 0, stream,
                     cand, cand_cnt, prob_lattice, out_ids, out_parent, out_depth, out_mask, out_prob,
-                    d_anchor, vocab, gc);
+                    d_anchor, vocab, gc, out_primary_slot, d_suf_grafts);
     } else {
         pdl::launch(k_dflash_tree_select16, dim3(1), dim3(512), 0, stream,
                     pred_cb, succ_cb, cand, gate, out_ids, out_parent, out_depth, out_mask, out_prob,
-                    d_anchor, rank, vocab, inv_tau, b0, bd, gc, cand_cnt, row_alpha, tr, lp);
+                    d_anchor, rank, vocab, inv_tau, b0, bd, gc, cand_cnt, row_alpha, tr, lp,
+                    out_primary_slot, d_suf_grafts);
     }
 }
 

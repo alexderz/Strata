@@ -443,6 +443,24 @@ public:
             anchor_id, rank_, vocab_, cand_cnt, draft_temperature, rng, top_p);
     }
 
+    template <typename CandT>
+    DFlashTreePlan select_tree16(
+        const CandT* cand,
+        const float* gate,
+        int32_t anchor_id,
+        float tau,
+        const uint8_t* cand_cnt = nullptr,
+        float beta0 = 0.5f,
+        float beta_deep = 0.5f,
+        float gamma = 1.0f,
+        const float* row_alpha = nullptr,
+        float tau_ramp = 0.0f,
+        float logz_power = 0.0f) const noexcept {
+        return cpu_dflash_tree_select16<CandT>(
+            pred_, succ_, cand, gate, anchor_id, rank_, vocab_, tau, cand_cnt,
+            beta0, beta_deep, gamma, row_alpha, tau_ramp, logz_power);
+    }
+
 private:
     std::vector<uint16_t> owned_pred_;
     std::vector<uint16_t> owned_succ_;

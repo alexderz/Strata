@@ -8347,6 +8347,166 @@ static void test_gb10_sm121_policy_and_arch_fence() {
     std::printf("[PASS] test_gb10_sm121_policy_and_arch_fence (all 8 NVIDIA archs strictly separated)\n");
 }
 
+// ============================================================================
+// Test: Lossless multi-branch one-hot Leviathan tree + suffix verify + GPU/CPU graft parity
+// ============================================================================
+static void test_tree_leviathan_stochastic_cuda() {
+    namespace kern = strata::glimmer::kernels;
+
+    // 1. Verify k_verify_leviathan one-hot tree mode (top_k<=64 AND full-vocab top_k=0) and
+    //    one-hot linear suffix mode against CPU reference bit-for-bit.
+    const int vocab = 96;
+    const int W = 7;
+    std::vector<int32_t> h_tree_toks = {50, 3, 7, 11, 15, 19, 23};
+    std::vector<int32_t> h_tree_par  = {-1, 0, 0, 0, 1, 2, 2};
+    std::vector<int32_t> h_prim(W, -1);
+    strata::glimmer::compute_tree_primary_slots(h_tree_par.data(), W, h_prim.data());
+    CHECK_EQ(h_prim[0], 1, "primary[0] mismatch");
+    CHECK_EQ(h_prim[1], 4, "primary[1] mismatch");
+    CHECK_EQ(h_prim[2], 5, "primary[2] mismatch");
+    CHECK_EQ(h_prim[3], -1, "primary[3] leaf mismatch");
+
+    std::vector<float> h_logits(static_cast<size_t>(W) * vocab, -8.0f);
+    // Row 0: strong mass on fork child token 7 (slot 2), zero mass on primary token 3 -> must reject primary and rescue fork slot 2!
+    h_logits[0 * vocab + 7] = 12.0f;
+    // Row 2: strong mass on primary child token 19 (slot 5) -> must accept primary slot 5!
+    h_logits[2 * vocab + 19] = 12.0f;
+    // Row 5 (leaf): strong mass on bonus token 42 -> must emit bonus 42!
+    h_logits[5 * vocab + 42] = 12.0f;
+
+    DeviceBuf<float> d_logits(h_logits.size());
+    DeviceBuf<int32_t> d_ids(W), d_prim(W), d_out(W), d_acc(W);
+    d_logits.upload(h_logits);
+    d_ids.upload(h_tree_toks);
+    d_prim.upload(h_prim);
+
+    for (int top_k : {32, 0}) {
+        kern::k_verify_leviathan<<<W, 256>>>(
+            d_logits.ptr, d_ids.ptr, nullptr, nullptr,
+            d_out.ptr, d_acc.ptr, vocab, 1.0f, top_k, 1.0f, 0.0f,
+            0x12345678ULL, 1u, d_prim.ptr, /*one_hot_linear=*/false);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got_out = d_out.download();
+        const auto got_acc = d_acc.download();
+        CHECK_EQ(got_acc[0], 0, "row 0 primary must reject");
+        CHECK_EQ(got_out[0], 7, "row 0 residual must hit fork token 7");
+        CHECK_EQ(got_acc[2], 1, "row 2 primary must accept");
+        CHECK_EQ(got_out[2], 19, "row 2 must emit primary token 19");
+        CHECK_EQ(got_acc[5], 0, "leaf row 5 must have accept=0");
+        CHECK_EQ(got_out[5], 42, "leaf row 5 must emit bonus 42");
+
+        std::vector<int32_t> verified(W, -1);
+        const auto wr = strata::glimmer::verify_tree_leviathan_walk(
+            h_tree_toks.data(), h_tree_par.data(), h_prim.data(),
+            got_out.data(), got_acc.data(), W, verified.data());
+        CHECK_EQ(wr.accepted, 2, "fork rescue + primary follow must accept 2");
+        CHECK_EQ(wr.fork_rescued, 1, "fork_rescued must be 1");
+        CHECK_EQ(wr.compact.commit_n, 3, "commit_n must be 3");
+        CHECK_EQ(static_cast<int>(wr.compact.src[0]), 0, "compact[0] mismatch");
+        CHECK_EQ(static_cast<int>(wr.compact.src[1]), 2, "compact[1] mismatch");
+        CHECK_EQ(static_cast<int>(wr.compact.src[2]), 5, "compact[2] mismatch");
+        CHECK_EQ(verified[0], 7, "verified[0] mismatch");
+        CHECK_EQ(verified[1], 19, "verified[1] mismatch");
+        CHECK_EQ(verified[2], 42, "verified[2] mismatch");
+    }
+
+    // 2. One-hot linear suffix mode (`one_hot_linear=true`) across both top_k=32 and top_k=0.
+    std::vector<int32_t> h_suf = {50, 10, 20, 30};
+    std::vector<float> h_slogits(4u * vocab, -8.0f);
+    h_slogits[0 * vocab + 10] = 12.0f;
+    h_slogits[1 * vocab + 20] = 12.0f;
+    h_slogits[2 * vocab + 77] = 12.0f;
+    DeviceBuf<float> d_slogits(h_slogits.size());
+    DeviceBuf<int32_t> d_sids(4), d_sout(4), d_sacc(4);
+    d_slogits.upload(h_slogits);
+    d_sids.upload(h_suf);
+    for (int top_k : {32, 0}) {
+        kern::k_verify_leviathan<<<4, 256>>>(
+            d_slogits.ptr, d_sids.ptr, nullptr, nullptr,
+            d_sout.ptr, d_sacc.ptr, vocab, 1.0f, top_k, 1.0f, 0.0f,
+            0x9ABCDEF0ULL, 2u, /*tree_primary_slot=*/nullptr, /*one_hot_linear=*/true);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto so = d_sout.download();
+        const auto sa = d_sacc.download();
+        CHECK_EQ(sa[0], 1, "suffix row 0 must accept");
+        CHECK_EQ(sa[1], 1, "suffix row 1 must accept");
+        CHECK_EQ(sa[2], 0, "suffix row 2 must reject");
+        CHECK_EQ(so[0], 10, "suffix out[0] mismatch");
+        CHECK_EQ(so[1], 20, "suffix out[1] mismatch");
+        CHECK_EQ(so[2], 77, "suffix out[2] bonus mismatch");
+    }
+
+    // 3. GPU k_dflash_tree_select16_from_lattice out_primary_slot + TreeSuffixGrafts parity vs CPU.
+    constexpr int kV = 64;
+    constexpr int kR = 32;
+    std::mt19937 rng(2027u);
+    std::uniform_real_distribution<float> ud(-0.4f, 0.4f);
+    std::vector<uint16_t> h_pred(static_cast<size_t>(kV) * kR);
+    std::vector<uint16_t> h_succ(static_cast<size_t>(kV) * kR);
+    for (size_t i = 0; i < h_pred.size(); ++i) {
+        h_pred[i] = f32_to_bf16_bits(ud(rng));
+        h_succ[i] = f32_to_bf16_bits(ud(rng));
+    }
+    std::vector<kern::DraftCand> h_cands(15u * 16u);
+    for (int r = 0; r < 15; ++r) {
+        for (int c = 0; c < 16; ++c) {
+            h_cands[static_cast<size_t>(r * 16 + c)] = {2.0f - 0.15f * static_cast<float>(c), (r * 5 + c) % kV};
+        }
+    }
+    std::vector<float> h_gate(15u * kR, 0.25f);
+    const int32_t anchor = 9;
+
+    strata::glimmer::HostDFlashSelector host_sel;
+    host_sel.bind(h_pred.data(), h_succ.data(), kR, kV);
+    strata::glimmer::DFlashTreePlan ref_plan = host_sel.select_tree16(
+        h_cands.data(), h_gate.data(), anchor, 1.5f, nullptr, 0.5f, 0.5f, 1.0f);
+
+    strata::glimmer::TreeSuffixGrafts g{};
+    g.root_len = 2;
+    g.root_toks[0] = ref_plan.token_ids[1];
+    g.root_toks[1] = 61;
+    g.max_grafts = 3;
+    strata::glimmer::cpu_apply_tree_suffix_grafts(ref_plan, kV, g);
+    int32_t ref_prim[16] = {};
+    strata::glimmer::compute_tree_primary_slots(ref_plan.parent, 16, ref_prim);
+
+    DeviceBuf<__nv_bfloat16> d_pred(h_pred.size()), d_succ(h_succ.size());
+    d_pred.upload(reinterpret_cast<const __nv_bfloat16*>(h_pred.data()), h_pred.size());
+    d_succ.upload(reinterpret_cast<const __nv_bfloat16*>(h_succ.data()), h_succ.size());
+    DeviceBuf<kern::DraftCand> d_cands(h_cands.size()); d_cands.upload(h_cands);
+    DeviceBuf<float> d_gate(h_gate.size()); d_gate.upload(h_gate);
+    DeviceBuf<int32_t> d_anchor(1); d_anchor.upload(&anchor, 1);
+    DeviceBuf<int32_t> d_tids(16), d_tpar(16), d_tdep(16), d_tprim(16);
+    DeviceBuf<uint16_t> d_tmask(16);
+    DeviceBuf<float> d_tprob(16), d_lat(15u * 16u * 16u);
+    DeviceBuf<strata::glimmer::TreeSuffixGrafts> d_graft(1);
+    d_graft.upload(&g, 1);
+
+    kern::launch_dflash_tree_select16(
+        d_pred.ptr, d_succ.ptr, d_cands.ptr, d_gate.ptr,
+        d_tids.ptr, d_tpar.ptr, d_tdep.ptr, d_tmask.ptr, d_tprob.ptr,
+        d_anchor.ptr, kR, kV, 1.5f, nullptr, nullptr, 0.5f, 0.5f, 1.0f,
+        d_lat.ptr, nullptr, 0.0f, 0.0f, d_tprim.ptr, d_graft.ptr);
+    GLIMMER_CUDA_CHECK(cudaGetLastError());
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto gpu_ids = d_tids.download();
+    const auto gpu_par = d_tpar.download();
+    const auto gpu_dep = d_tdep.download();
+    const auto gpu_mask = d_tmask.download();
+    const auto gpu_prim = d_tprim.download();
+    for (int i = 0; i < 16; ++i) {
+        CHECK_EQ(gpu_ids[i], ref_plan.token_ids[i], "grafted tree token_ids mismatch vs CPU");
+        CHECK_EQ(gpu_par[i], ref_plan.parent[i], "grafted tree parent mismatch vs CPU");
+        CHECK_EQ(gpu_dep[i], ref_plan.depth[i], "grafted tree depth mismatch vs CPU");
+        CHECK_EQ(gpu_mask[i], ref_plan.attn_mask[i], "grafted tree mask mismatch vs CPU");
+        CHECK_EQ(gpu_prim[i], ref_prim[i], "grafted tree primary_slot mismatch vs CPU");
+    }
+    std::printf("[PASS] test_tree_leviathan_stochastic_cuda (tree+suffix top_k=32/0 + graft/primary GPU==CPU)\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -8424,6 +8584,7 @@ int main(int argc, char** argv) {
         run_if("test_fast_lattice_tree16_parity", [&]() { test_fast_lattice_tree16_parity(); });
         run_if("test_tree_ze_exp_race_exactness", [&]() { test_tree_ze_exp_race_exactness(); });
         run_if("test_tree_nongreedy_e2e_parity", [&]() { test_tree_nongreedy_e2e_parity(tmp); });
+        run_if("test_tree_leviathan_stochastic_cuda", [&]() { test_tree_leviathan_stochastic_cuda(); });
         run_if("test_tree_verify_kv_fallback_fail_closed", [&]() { test_tree_verify_kv_fallback_fail_closed(); });
         run_if("test_rank1_adapter_parity", [&]() { test_rank1_adapter_parity(tmp); });
         run_if("test_pascal_sm61_dp4a_parity", [&]() { test_pascal_sm61_dp4a_parity(); });

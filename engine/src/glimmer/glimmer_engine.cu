@@ -1264,6 +1264,8 @@ struct DeviceWorkspace {
     int32_t* df_tree_depth = nullptr;  // [16] tree node depths
     uint16_t* df_tree_mask = nullptr;  // [16] ancestor bitmasks over [0..15]
     float* df_tree_prob = nullptr;     // [16] cumulative path probabilities
+    int32_t* df_tree_primary_slot = nullptr; // [16] argmax-first primary child slot (-1 for leaves)
+    TreeSuffixGrafts* df_tree_suf_grafts = nullptr; // [1] optional root/branch suffix grafts
     float* df_row_alpha = nullptr;     // [15] exact top-16/full-vocab probability coverage ratio
     float* df_prob_lattice = nullptr;  // [15 * 16 * 16] precomputed transition probability lattice
     TreeCompactIndices* df_tree_compact = nullptr; // [1] device compaction plan for cond_loop
@@ -1733,6 +1735,8 @@ struct GlimmerEngine::Impl {
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
+    bool use_spec_stats = false;
+    bool tree_suf_grafts_dirty = false;
     bool cvec_active = false;
     int cvec_mode = 1;
     std::vector<float> cvec_dir_host;
@@ -2447,6 +2451,9 @@ struct GlimmerEngine::Impl {
     PinnedBuf<int32_t> h_tree_depth;
     PinnedBuf<uint16_t> h_tree_mask;
     PinnedBuf<float> h_tree_prob;
+    PinnedBuf<int32_t> h_tree_draft_ids;
+    PinnedBuf<int32_t> h_tree_primary_slot;
+    PinnedBuf<TreeSuffixGrafts> h_tree_suf_grafts;
 
     struct RepackedEntry {
         GpuMatrix* mat = nullptr;
@@ -2769,7 +2776,8 @@ struct GlimmerEngine::Impl {
           df2_adaptive((opts.df2_adaptive >= 0) ? (opts.df2_adaptive != 0) : flags.df2_adaptive),
           suffix_strict((opts.suffix_strict >= 0) ? (opts.suffix_strict != 0) : flags.suffix_strict),
           prof_ops(opts.profile_ops || flags.profile_ops),
-          prof_rounds(opts.profile_rounds || flags.profile) {
+          prof_rounds(opts.profile_rounds || flags.profile),
+          use_spec_stats(flags.spec_stats) {
         if (df2_adaptive && df2_selector == Df2SelectorMode::Greedy) {
             // Upgrade to Bellman DP so cumulative survival probabilities are populated for adaptive width.
             df2_selector = Df2SelectorMode::Bellman;
@@ -3823,6 +3831,9 @@ struct GlimmerEngine::Impl {
                 w.df_tree_depth = w.alloc<int32_t>(16u);
                 w.df_tree_mask = w.alloc<uint16_t>(16u);
                 w.df_tree_prob = w.alloc<float>(16u);
+                w.df_tree_primary_slot = w.alloc<int32_t>(16u);
+                w.df_tree_suf_grafts = w.alloc<TreeSuffixGrafts>(1u);
+                GLIMMER_CUDA_CHECK(cudaMemsetAsync(w.df_tree_suf_grafts, 0, sizeof(TreeSuffixGrafts), w.stream));
                 w.df_row_alpha = w.alloc<float>(15u);
                 w.df_prob_lattice = w.alloc<float>(15u * 16u * 16u);
                 w.df_tree_compact = w.alloc<TreeCompactIndices>(1u);
@@ -3833,6 +3844,10 @@ struct GlimmerEngine::Impl {
                 h_tree_depth.alloc(16u);
                 h_tree_mask.alloc(16u);
                 h_tree_prob.alloc(16u);
+                h_tree_draft_ids.alloc(16u);
+                h_tree_primary_slot.alloc(16u);
+                h_tree_suf_grafts.alloc(1u);
+                std::memset(h_tree_suf_grafts.get(), 0, sizeof(TreeSuffixGrafts));
                 w.df_cache_k.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 w.df_cache_v.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 for (int l = 0; l < dc.n_layers; ++l) {
@@ -4256,7 +4271,8 @@ struct GlimmerEngine::Impl {
              (swa_kv_mode == KvMode::Fp16 || swa_kv_mode == KvMode::Q8_0)) ||
             (global_kv_mode == KvMode::Fp16 && swa_kv_mode == KvMode::Fp16);
         const bool tree_supported_init =
-            model.df_cfg.enabled && !has_cpu_ffn && !model.selector_on_host &&
+            model.df_cfg.enabled && !has_cpu_ffn &&
+            (!model.selector_on_host || host_selector.ready()) &&
             model.num_gpus == 1 && !tp_active && !paged_batch_active && !kv_headmajor_fp16 && tree_kv_ok_init;
         if (df2_selector == Df2SelectorMode::Tree && !tree_supported_init) {
             df2_selector = model.selector_on_host ? Df2SelectorMode::Greedy : Df2SelectorMode::Bellman;
@@ -4554,6 +4570,9 @@ struct GlimmerEngine::Impl {
         h_tree_depth.reset();
         h_tree_mask.reset();
         h_tree_prob.reset();
+        h_tree_draft_ids.reset();
+        h_tree_primary_slot.reset();
+        h_tree_suf_grafts.reset();
         if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
             cudaSetDevice(tail_device());
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
@@ -9060,6 +9079,53 @@ struct GlimmerEngine::Impl {
         run_target();
     }
 
+    // Pipelined single-GPU W=16 tree verify reading token IDs directly from device `ws[0].df_ids`
+    // (eliminates intermediate D2H + host sync + H2D token bounce between draft_propose and verify).
+    void forward_target_tree_gpu16(int pos0, LogitMode mode = LogitMode::AllRaw) {
+        if (paged_batch_active || model.num_gpus != 1 || !can_gpu_embed()) {
+            throw std::runtime_error("forward_target_tree_gpu16 requires solo single-GPU mode with GPU embeddings");
+        }
+        cur_pos0 = pos0;
+        auto& w = ws[0];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, pos0);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_tok_ids, w.df_ids,
+                                           static_cast<size_t>(kMaxDraft) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToDevice, w.stream));
+        note_target_kv_write(pos0, kMaxDraft);
+
+        struct TreeFlagGuard {
+            bool& flag;
+            explicit TreeFlagGuard(bool& f) : flag(f) { flag = true; }
+            ~TreeFlagGuard() { flag = false; }
+        } guard(active_tree_verify);
+
+        auto run_target = [&]() {
+            gather_embed_gpu(w, w.d_tok_ids, w.res, kMaxDraft, /*rms_norm=*/true);
+            forward_target_body(kMaxDraft, mode, /*capture_taps=*/true);
+        };
+
+        const int gidx = width_to_graph_idx(kMaxDraft);
+        if (!prof_ops_active && !has_cpu_ffn && gidx >= 0) {
+            const bool warm_lt = true;
+            if (mode == LogitMode::AllGreedyArgmax &&
+                run_or_capture_graph(0, w.stream,
+                                     graph_greedy_tree_taps[gidx],
+                                     graph_greedy_tree_taps_state[gidx],
+                                     run_target, nullptr, warm_lt)) {
+                return;
+            }
+            if (mode == LogitMode::AllRaw &&
+                run_or_capture_graph(0, w.stream,
+                                     graph_raw_tree_taps[gidx],
+                                     graph_raw_tree_taps_state[gidx],
+                                     run_target, nullptr, warm_lt)) {
+                return;
+            }
+        }
+        run_target();
+    }
+
     void compact_tree_state(int pos0, const TreeCompactIndices& idx) {
         if (idx.commit_n <= 1 || idx.is_identity()) return;
         auto& w = ws[0];
@@ -9502,6 +9568,86 @@ struct GlimmerEngine::Impl {
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
+    // Lossless one-hot linear Leviathan verification for SuffixDrafter drafts (`temp > 0`, non-ZE).
+    std::vector<int32_t> verify_tokens_suffix_leviathan(int count, const int32_t* h_draft_ids,
+                                                        const SampleOptions& opts,
+                                                        std::mt19937_64& rng, uint32_t step_idx,
+                                                        int& out_accepted) {
+        const int td = tail_device();
+        auto& w = ws[td];
+        const int vocab = model.cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+        if (!w.df_ids) {
+            w.df_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
+            w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
+            rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
+        }
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_ids, h_draft_ids,
+                                           static_cast<size_t>(count) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        const uint64_t step_seed = rng();
+        kernels::k_verify_leviathan<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
+            w.logits, w.df_ids, nullptr, nullptr,
+            w.argmax_ids, w.df_accept, vocab, inv_temp,
+            opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx,
+            /*tree_primary_slot=*/nullptr, /*one_hot_linear=*/true);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
+                                           static_cast<size_t>(count) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
+                                           static_cast<size_t>(count) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        check_tp_ar_ok();
+        out_accepted = 0;
+        while (out_accepted < count - 1 && h_out_acc.get()[out_accepted]) ++out_accepted;
+        return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
+    }
+
+    // Lossless multi-branch one-hot Leviathan tree verification (`temp > 0`, non-ZE, unpenalized).
+    // When `readback_tree` is true (pipelined single-sync W=16 round), also copies `df_ids`,
+    // `df_tree_parent`, and `df_tree_primary_slot` in the same single host sync.
+    TreeLeviathanWalkResult verify_tree_tokens_leviathan(
+        int W, const int32_t* host_draft_ids, const SampleOptions& opts,
+        std::mt19937_64& rng, uint32_t step_idx,
+        std::vector<int32_t>& out_verified,
+        bool readback_tree = false) {
+        auto& w = ws[0];
+        const int vocab = model.cfg.vocab_size;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+        const uint64_t step_seed = rng();
+        kernels::k_verify_leviathan<<<static_cast<unsigned>(W), 256, 0, w.stream>>>(
+            w.logits, w.df_ids, nullptr, nullptr,
+            w.argmax_ids, w.df_accept, vocab, inv_temp,
+            opts.top_k, opts.top_p, opts.min_p, step_seed, step_idx,
+            w.df_tree_primary_slot, /*one_hot_linear=*/false);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
+                                           static_cast<size_t>(W) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_acc.get(), w.df_accept,
+                                           static_cast<size_t>(W) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        if (readback_tree) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_draft_ids.get(), w.df_ids,
+                                               static_cast<size_t>(W) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_parent.get(), w.df_tree_parent,
+                                               static_cast<size_t>(W) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_primary_slot.get(), w.df_tree_primary_slot,
+                                               static_cast<size_t>(W) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        out_verified.resize(static_cast<size_t>(W));
+        const int32_t* t_ids = readback_tree ? h_tree_draft_ids.get() : host_draft_ids;
+        return verify_tree_leviathan_walk(
+            t_ids, h_tree_parent.get(), h_tree_primary_slot.get(),
+            h_out_ids.get(), h_out_acc.get(), W, out_verified.data());
+    }
+
     std::vector<int32_t> verify_tokens_ze(int count, const int32_t* h_draft_ids,
                                           const SampleOptions& opts, uint64_t ze_seed,
                                           uint64_t abs_pos0, int& out_accepted) {
@@ -9686,7 +9832,7 @@ struct GlimmerEngine::Impl {
     }
 
     void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph,
-                                bool force_linear_chain = false) {
+                                bool force_linear_chain = false, bool allow_suf_grafts = false) {
         const auto& dc = model.df_cfg;
         const auto& cfg = model.cfg;
         const int M = dc.block_size; // 16
@@ -10060,7 +10206,9 @@ struct GlimmerEngine::Impl {
                     w.df_cand_cnt, w.stream, df2_beta0, df2_beta_deep, df2_gamma,
                     w.df_prob_lattice,
                     have_row_alpha ? w.df_row_alpha : nullptr,
-                    df2_tau_ramp, df2_logz);
+                    df2_tau_ramp, df2_logz,
+                    w.df_tree_primary_slot,
+                    allow_suf_grafts ? w.df_tree_suf_grafts : nullptr);
             } else {
                 kernels::launch_dflash_selector_chain15(
                     reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
@@ -10071,7 +10219,56 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, bool force_linear_chain = false) {
+    void upload_tree_suf_grafts_async(DeviceWorkspace& w, const TreeSuffixGrafts* suf_grafts) {
+        if (!w.df_tree_suf_grafts || !h_tree_suf_grafts.get()) return;
+        const bool has_g = (suf_grafts != nullptr && suf_grafts->max_grafts > 0 &&
+                            (suf_grafts->root_len > 0 || suf_grafts->n_branches > 0));
+        if (has_g) {
+            *h_tree_suf_grafts.get() = *suf_grafts;
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_tree_suf_grafts, h_tree_suf_grafts.get(),
+                                               sizeof(TreeSuffixGrafts), cudaMemcpyHostToDevice, w.stream));
+            tree_suf_grafts_dirty = true;
+        } else if (tree_suf_grafts_dirty) {
+            std::memset(h_tree_suf_grafts.get(), 0, sizeof(TreeSuffixGrafts));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_tree_suf_grafts, h_tree_suf_grafts.get(),
+                                               sizeof(int32_t) * 4u, cudaMemcpyHostToDevice, w.stream));
+            tree_suf_grafts_dirty = false;
+        }
+    }
+
+    // Async GPU-resident Tree-16 proposal with zero host sync (paired with forward_target_tree_gpu16).
+    void draft_propose_tree16_async(int32_t anchor_id, int df_pos,
+                                    const TreeSuffixGrafts* suf_grafts = nullptr) {
+        const auto& dc = model.df_cfg;
+        const int M = dc.block_size; // 16
+        auto& w = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+
+        h_df_anchor.get()[0] = anchor_id;
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
+        upload_tree_suf_grafts_async(w, suf_grafts);
+
+        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos);
+        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
+        note_draft_kv_write(df_pos, M);
+
+        auto draft_propose_body = [&]() {
+            draft_propose_body_gpu(w, /*gpu_anchor_emb=*/true, /*gpu_sel_in_graph=*/true,
+                                   /*force_linear_chain=*/false, /*allow_suf_grafts=*/true);
+        };
+        Turn turn;
+        turn.take(this, model.draft_device, 2, w.stream);
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft, graph_draft_state,
+                                  draft_propose_body, &graph_draft_raw, /*warmup_first=*/true)) {
+            draft_propose_body();
+        }
+        turn.give();
+    }
+
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, bool force_linear_chain = false,
+                                       const TreeSuffixGrafts* suf_grafts = nullptr) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -10100,13 +10297,18 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        const bool eff_linear = force_linear_chain && (df2_selector == Df2SelectorMode::Tree);
+        if (gpu_sel_in_graph && !eff_linear && df2_selector == Df2SelectorMode::Tree) {
+            upload_tree_suf_grafts_async(w, suf_grafts);
+        }
+
         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos);
         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
         note_draft_kv_write(df_pos, M);
 
-        const bool eff_linear = force_linear_chain && (df2_selector == Df2SelectorMode::Tree);
         auto draft_propose_body = [&]() {
-            draft_propose_body_gpu(w, gpu_anchor_emb, gpu_sel_in_graph, eff_linear);
+            draft_propose_body_gpu(w, gpu_anchor_emb, gpu_sel_in_graph, eff_linear,
+                                   /*allow_suf_grafts=*/true);
         };
         Turn turn;
         turn.take(this, model.draft_device, 2, w.stream);
@@ -10123,7 +10325,7 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
         if (model.selector_on_host && host_selector.ready()) {
-            // Host-RAM rank-256 chain selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
+            // Host-RAM rank-256 selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
                 cudaMemcpyDeviceToHost, w.stream));
@@ -10135,14 +10337,46 @@ struct GlimmerEngine::Impl {
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
 
+            const int td = tail_device();
+            auto& tw = ws[td];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+
+            if (!eff_linear && df2_selector == Df2SelectorMode::Tree && tw.df_tree_parent) {
+                DFlashTreePlan plan = host_selector.select_tree16(
+                    h_df_cands.get(), h_df_gate.get(), anchor_id, df2_tau,
+                    h_df_cand_cnt.get(), df2_beta0, df2_beta_deep, df2_gamma,
+                    nullptr, df2_tau_ramp, df2_logz);
+                if (suf_grafts != nullptr && suf_grafts->max_grafts > 0 &&
+                    (suf_grafts->root_len > 0 || suf_grafts->n_branches > 0)) {
+                    cpu_apply_tree_suffix_grafts(plan, model.cfg.vocab_size, *suf_grafts);
+                }
+                std::memcpy(h_df_ids_sel.get(), plan.token_ids, static_cast<size_t>(M) * sizeof(int32_t));
+                std::memcpy(h_tree_parent.get(), plan.parent, 16u * sizeof(int32_t));
+                std::memcpy(h_tree_depth.get(), plan.depth, 16u * sizeof(int32_t));
+                std::memcpy(h_tree_mask.get(), plan.attn_mask, 16u * sizeof(uint16_t));
+                std::memcpy(h_tree_prob.get(), plan.node_prob, 16u * sizeof(float));
+                compute_tree_primary_slots(plan.parent, M, h_tree_primary_slot.get());
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_ids, h_df_ids_sel.get(),
+                                                   static_cast<size_t>(M) * sizeof(int32_t),
+                                                   cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_tree_parent, h_tree_parent.get(),
+                                                   16u * sizeof(int32_t), cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_tree_depth, h_tree_depth.get(),
+                                                   16u * sizeof(int32_t), cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_tree_mask, h_tree_mask.get(),
+                                                   16u * sizeof(uint16_t), cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_tree_prob, h_tree_prob.get(),
+                                                   16u * sizeof(float), cudaMemcpyHostToDevice, tw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tw.df_tree_primary_slot, h_tree_primary_slot.get(),
+                                                   16u * sizeof(int32_t), cudaMemcpyHostToDevice, tw.stream));
+                return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + M);
+            }
+
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
                 h_df_ids_sel.get(), h_df_cand_q_sel.get(),
                 anchor_id, h_df_cand_cnt.get());
 
-            const int td = tail_device();
-            auto& tw = ws[td];
-            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 tw.df_ids, h_df_ids_sel.get(), static_cast<size_t>(M) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, tw.stream));
@@ -10185,6 +10419,8 @@ struct GlimmerEngine::Impl {
                                                16u * sizeof(uint16_t), cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_prob.get(), w.df_tree_prob,
                                                16u * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_primary_slot.get(), w.df_tree_primary_slot,
+                                               16u * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
         } else if (df2_adaptive && w.df_surv &&
                    (eff_linear || df2_selector == Df2SelectorMode::Bellman || df2_selector == Df2SelectorMode::Viterbi)) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_df_surv.get(), w.df_surv,
@@ -12714,8 +12950,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
 
-    // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
-    const bool suffix_active = impl_->use_suffix && !want_lp && (opts.temperature <= 0.0f || impl_->use_ze_spec);
+    // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required), chained ahead of DFlash-2,
+    // and losslessly in both greedy/ZE and standard sampled (`temp > 0`, non-ZE) decoding.
+    const bool suffix_active = impl_->use_suffix && !want_lp;
+    const bool linear_suffix_ok = impl_->use_suffix && !want_lp && (opts.temperature <= 0.0f || impl_->use_ze_spec);
+    SpecTreeRunMetrics spec_metrics{};
     if (suffix_active) {
         const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                                    ? *penalty_prompt_override
@@ -12778,8 +13017,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
              (impl_->swa_kv_mode == KvMode::Fp16 || impl_->swa_kv_mode == KvMode::Q8_0));
         const bool use_tree_mode =
             (impl_->df2_selector == Df2SelectorMode::Tree) &&
-            (greedy_fast || impl_->use_ze_spec) &&
-            !impl_->has_cpu_ffn && !impl_->model.selector_on_host &&
+            !want_lp &&
+            !impl_->has_cpu_ffn &&
+            (!impl_->model.selector_on_host || impl_->host_selector.ready()) &&
             impl_->model.num_gpus == 1 && !impl_->paged_batch_active &&
             (tree_kv_ok || (impl_->global_kv_mode == KvMode::Fp16 && impl_->swa_kv_mode == KvMode::Fp16));
         const bool hybrid_linear_fallback =
@@ -12843,7 +13083,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             const bool allow_w24 = impl_->suffix_strict
                                        ? (sp.can_wide24() && (sp.from_cursor || sp.matched_ctx_len >= 8 || shadow_high_conf))
                                        : sp.can_wide24();
-            if (allow_w64 && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+            const bool sampled_wide64_ok =
+                suffix_active && !linear_suffix_ok &&
+                sp.can_wide64() && sp.from_cursor && sp.draft_len >= 48 && sp.matched_ctx_len >= 12;
+            if (((linear_suffix_ok && allow_w64) || sampled_wide64_ok) &&
+                rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(64u);
                 draft_ids[0] = tok;
@@ -12855,7 +13099,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 63; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (allow_w32 && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+            } else if (linear_suffix_ok && allow_w32 && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
                 // Wide-32 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(32u);
                 draft_ids[0] = tok;
@@ -12867,7 +13111,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 31; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (allow_w24 && rem_gen >= 10 && pos + 24 <= impl_->max_ctx && max_allowed_width >= 24) {
+            } else if (linear_suffix_ok && allow_w24 && rem_gen >= 10 && pos + 24 <= impl_->max_ctx && max_allowed_width >= 24) {
                 // E9: Wide-24 lossless suffix verify burst alongside DFlash-2 for 14..23 token copy matches.
                 draft_ids.resize(24u);
                 draft_ids[0] = tok;
@@ -12879,7 +13123,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 23; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (sp.has_draft()) {
+            } else if (linear_suffix_ok && sp.has_draft()) {
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
                 const bool high_conf = impl_->suffix_strict
@@ -13021,6 +13265,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         stats.rounds += cs.rounds;
                         stats.drafts_accepted += cs.accepted_total;
                         stats.drafts_offered += cs.offered_total;
+                        if (impl_->use_spec_stats) {
+                            spec_metrics.cond_loop_rounds += cs.rounds;
+                            if (impl_->df2_selector == Df2SelectorMode::Tree) spec_metrics.tree_rounds += cs.rounds;
+                            else spec_metrics.linear_rounds += cs.rounds;
+                            spec_metrics.accepted_dflash += cs.accepted_total;
+                        }
                         if (suffix_active && !burst_toks.empty()) {
                             impl_->suffix.commit(static_cast<int>(burst_toks.size()), burst_toks.data(), -1);
                             impl_->suffix.tick_dflash_round();
@@ -13037,75 +13287,131 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             const double t_rnd_wall = (!from_suffix && (adapt_linear || (use_tree_mode && impl_->df2_adaptive))) ? now_sec() : 0.0;
             bool run_tree_this_round = false;
+            bool pipelined_tree16 = false;
             int adapt_wi = -1;
             float adapt_pred_acc = 0.0f;
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos, hybrid_linear_fallback);
-                if (use_tree_mode) {
+                TreeSuffixGrafts suf_grafts{};
+                bool has_suf_grafts = false;
+                if (use_tree_mode && suffix_active) {
+                    if (sp.has_draft()) {
+                        const int rlen = std::min(4, sp.draft_len);
+                        suf_grafts.root_len = rlen;
+                        for (int i = 0; i < rlen; ++i) {
+                            suf_grafts.root_toks[i] = sp.draft_tokens[static_cast<size_t>(i)];
+                        }
+                    }
+                    suf_grafts.n_branches = impl_->suffix.peek_branch_grafts(
+                        tok, (suf_grafts.root_len > 0) ? suf_grafts.root_toks[0] : -1,
+                        suf_grafts.branch_packed, 2);
+                    if (suf_grafts.root_len > 0 || suf_grafts.n_branches > 0) {
+                        suf_grafts.max_grafts = 3;
+                        has_suf_grafts = true;
+                    }
+                }
+                pipelined_tree16 =
+                    use_tree_mode && !greedy_fast && !impl_->use_ze_spec &&
+                    opts.temperature > 0.0f && !pen_on && !impl_->df2_adaptive &&
+                    !impl_->model.selector_on_host && impl_->can_gpu_embed() &&
+                    impl_->model.num_gpus == 1 && df_verify_w == Impl::kMaxDraft &&
+                    !prof && !impl_->prof_ops_active;
+                if (pipelined_tree16) {
                     run_tree_this_round = true;
-                    int tree_w = std::min(df_verify_w, Impl::kMaxDraft);
-                    if (impl_->df2_adaptive) {
-                        const float* tp = impl_->h_tree_prob.get();
-                        float ea8 = 0.0f, ea16 = 0.0f;
-                        for (int i = 1; i < 8; ++i) ea8 += std::pow(std::max(0.0f, tp[i]), calib_gamma);
-                        ea16 = ea8;
-                        for (int i = 8; i < 16; ++i) ea16 += std::pow(std::max(0.0f, tp[i]), calib_gamma);
-                        const float sc8 = (1.0f + ea8) / ema_ms_tree[0];
-                        const float sc16 = (1.0f + ea16) / ema_ms_tree[1];
-                        if (sc8 >= sc16) {
-                            tree_w = 8; adapt_wi = 0; adapt_pred_acc = ea8; w16_streak = 0;
-                        } else {
-                            tree_w = 16; adapt_wi = 1; adapt_pred_acc = ea16; ++w16_streak;
+                    impl_->draft_propose_tree16_async(tok, pos, has_suf_grafts ? &suf_grafts : nullptr);
+                } else {
+                    draft_ids = impl_->draft_propose(tok, pos, hybrid_linear_fallback,
+                                                     has_suf_grafts ? &suf_grafts : nullptr);
+                    if (use_tree_mode) {
+                        run_tree_this_round = true;
+                        int tree_w = std::min(df_verify_w, Impl::kMaxDraft);
+                        if (impl_->df2_adaptive) {
+                            const float* tp = impl_->h_tree_prob.get();
+                            float ea8 = 0.0f, ea16 = 0.0f;
+                            for (int i = 1; i < 8; ++i) ea8 += std::pow(std::max(0.0f, tp[i]), calib_gamma);
+                            ea16 = ea8;
+                            for (int i = 8; i < 16; ++i) ea16 += std::pow(std::max(0.0f, tp[i]), calib_gamma);
+                            const float sc8 = (1.0f + ea8) / ema_ms_tree[0];
+                            const float sc16 = (1.0f + ea16) / ema_ms_tree[1];
+                            if (sc8 >= sc16) {
+                                tree_w = 8; adapt_wi = 0; adapt_pred_acc = ea8; w16_streak = 0;
+                            } else {
+                                tree_w = 16; adapt_wi = 1; adapt_pred_acc = ea16; ++w16_streak;
+                            }
+                        } else if (tree_w > 8) {
+                            tree_w = 16;
+                        } else if (tree_w > 4) {
+                            tree_w = 8;
                         }
-                    } else if (tree_w > 8) {
-                        tree_w = 16;
-                    } else if (tree_w > 4) {
-                        tree_w = 8;
-                    }
-                    if (static_cast<int>(draft_ids.size()) > tree_w) {
-                        draft_ids.resize(static_cast<size_t>(tree_w));
-                    }
-                } else if (adapt_linear) {
-                    const float* spv = impl_->h_df_surv.get();
-                    constexpr int kCandW[3] = {4, 8, 16};
-                    float best_score = -1.0f;
-                    int best_i = 2;
-                    float best_ea = 0.0f;
-                    for (int wi = 0; wi < 3; ++wi) {
-                        float ea = 0.0f;
-                        for (int k = 1; k < kCandW[wi]; ++k) {
-                            ea += std::pow(std::max(0.0f, spv[k]), calib_gamma);
+                        if (static_cast<int>(draft_ids.size()) > tree_w) {
+                            draft_ids.resize(static_cast<size_t>(tree_w));
                         }
-                        const float sc = (1.0f + ea) / ema_ms_lin[wi];
-                        if (sc > best_score) {
-                            best_score = sc;
-                            best_i = wi;
-                            best_ea = ea;
+                    } else if (adapt_linear) {
+                        const float* spv = impl_->h_df_surv.get();
+                        constexpr int kCandW[3] = {4, 8, 16};
+                        float best_score = -1.0f;
+                        int best_i = 2;
+                        float best_ea = 0.0f;
+                        for (int wi = 0; wi < 3; ++wi) {
+                            float ea = 0.0f;
+                            for (int k = 1; k < kCandW[wi]; ++k) {
+                                ea += std::pow(std::max(0.0f, spv[k]), calib_gamma);
+                            }
+                            const float sc = (1.0f + ea) / ema_ms_lin[wi];
+                            if (sc > best_score) {
+                                best_score = sc;
+                                best_i = wi;
+                                best_ea = ea;
+                            }
                         }
+                        adapt_wi = best_i;
+                        adapt_pred_acc = best_ea;
+                        const int w_pick = kCandW[best_i];
+                        if (w_pick == 16) ++w16_streak;
+                        else w16_streak = 0;
+                        if (static_cast<int>(draft_ids.size()) > w_pick) {
+                            draft_ids.resize(static_cast<size_t>(w_pick));
+                        }
+                    } else if (static_cast<int>(draft_ids.size()) > df_verify_w) {
+                        draft_ids.resize(static_cast<size_t>(df_verify_w));
                     }
-                    adapt_wi = best_i;
-                    adapt_pred_acc = best_ea;
-                    const int w_pick = kCandW[best_i];
-                    if (w_pick == 16) ++w16_streak;
-                    else w16_streak = 0;
-                    if (static_cast<int>(draft_ids.size()) > w_pick) {
-                        draft_ids.resize(static_cast<size_t>(w_pick));
-                    }
-                } else if (static_cast<int>(draft_ids.size()) > df_verify_w) {
-                    draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }
             }
-            const int W = static_cast<int>(draft_ids.size());
+            const int W = pipelined_tree16 ? Impl::kMaxDraft : static_cast<int>(draft_ids.size());
             const double t1 = prof ? now_sec() : 0.0;
 
             impl_->ensure_kv_mapped(pos + W);
             int accepted = 0;
+            int fork_rescued_this_round = 0;
+            int fork_bonus_this_round = 0;
             std::vector<int32_t> verified;
             TreeCompactIndices tree_idx{};
             if (run_tree_this_round) {
                 ++impl_->dispatch_cnt.tree_rounds;
-                if (greedy_fast) {
+                if (pipelined_tree16) {
+                    impl_->forward_target_tree_gpu16(pos, LogitMode::AllRaw);
+                    const TreeLeviathanWalkResult wr = impl_->verify_tree_tokens_leviathan(
+                        W, nullptr, opts, rng, static_cast<uint32_t>(stats.rounds),
+                        verified, /*readback_tree=*/true);
+                    accepted = wr.accepted;
+                    tree_idx = wr.compact;
+                    fork_rescued_this_round = wr.fork_rescued;
+                    fork_bonus_this_round = wr.fork_bonus_tokens;
+                } else if (greedy_fast) {
                     impl_->forward_target_tree(draft_ids.data(), W, pos, LogitMode::AllGreedyArgmax);
+                    const std::vector<int32_t> t_arg = impl_->read_argmax_ids(W);
+                    verified.resize(static_cast<size_t>(W));
+                    accepted = verify_tree_greedy(
+                        draft_ids.data(), impl_->h_tree_parent.get(), t_arg.data(), W,
+                        verified.data(), tree_idx);
+                } else if (opts.temperature > 0.0f && !pen_on && impl_->use_ze_spec) {
+                    impl_->forward_target_tree(draft_ids.data(), W, pos, LogitMode::AllRaw);
+                    auto& tw = impl_->ws[0];
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+                    kernels::k_verify_exp_race<<<static_cast<unsigned>(W), 256, 0, tw.stream>>>(
+                        tw.logits, nullptr, tw.argmax_ids, nullptr,
+                        cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                        ze_seed, static_cast<uint64_t>(pos), tw.df_tree_depth);
                     const std::vector<int32_t> t_arg = impl_->read_argmax_ids(W);
                     verified.resize(static_cast<size_t>(W));
                     accepted = verify_tree_greedy(
@@ -13113,19 +13419,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         verified.data(), tree_idx);
                 } else if (opts.temperature > 0.0f && !pen_on) {
                     impl_->forward_target_tree(draft_ids.data(), W, pos, LogitMode::AllRaw);
-                    auto& tw = impl_->ws[0];
-                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                    const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-                    const uint64_t r_seed = impl_->use_ze_spec ? ze_seed : rng();
-                    kernels::k_verify_exp_race<<<static_cast<unsigned>(W), 256, 0, tw.stream>>>(
-                        tw.logits, nullptr, tw.argmax_ids, nullptr,
-                        cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                        r_seed, static_cast<uint64_t>(pos), tw.df_tree_depth);
-                    const std::vector<int32_t> t_arg = impl_->read_argmax_ids(W);
-                    verified.resize(static_cast<size_t>(W));
-                    accepted = verify_tree_greedy(
-                        draft_ids.data(), impl_->h_tree_parent.get(), t_arg.data(), W,
-                        verified.data(), tree_idx);
+                    const TreeLeviathanWalkResult wr = impl_->verify_tree_tokens_leviathan(
+                        W, draft_ids.data(), opts, rng, static_cast<uint32_t>(stats.rounds),
+                        verified, /*readback_tree=*/false);
+                    accepted = wr.accepted;
+                    tree_idx = wr.compact;
+                    fork_rescued_this_round = wr.fork_rescued;
+                    fork_bonus_this_round = wr.fork_bonus_tokens;
                 } else {
                     impl_->forward_target_tree(draft_ids.data(), W, pos, LogitMode::AllRaw);
                     auto& tw = impl_->ws[0];
@@ -13136,6 +13436,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     tree_idx.src[0] = 0;
                     verified.clear();
                     verified.reserve(static_cast<size_t>(W));
+                    const uint32_t step_id = static_cast<uint32_t>(stats.rounds);
                     while (true) {
                         if (pen_on) {
                             impl_->apply_penalties_gpu(cur, 1, path_pen_hist, nullptr, opts);
@@ -13144,13 +13445,22 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         if (opts.temperature > 0.0f) {
                             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                             const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-                            const uint64_t r_seed = impl_->use_ze_spec ? ze_seed : rng();
-                            const uint64_t abs_p = static_cast<uint64_t>(pos + impl_->h_tree_depth.get()[cur]);
-                            kernels::k_verify_exp_race<<<1, 256, 0, tw.stream>>>(
-                                tw.logits + static_cast<size_t>(cur) * static_cast<size_t>(cfg.vocab_size),
-                                nullptr, tw.argmax_ids, nullptr,
-                                cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                                r_seed, abs_p);
+                            if (impl_->use_ze_spec) {
+                                const uint64_t abs_p = static_cast<uint64_t>(pos + impl_->h_tree_depth.get()[cur]);
+                                kernels::k_verify_exp_race<<<1, 256, 0, tw.stream>>>(
+                                    tw.logits + static_cast<size_t>(cur) * static_cast<size_t>(cfg.vocab_size),
+                                    nullptr, tw.argmax_ids, nullptr,
+                                    cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                                    ze_seed, abs_p);
+                            } else {
+                                const uint64_t node_seed = rng();
+                                kernels::k_verify_leviathan<<<1, 256, 0, tw.stream>>>(
+                                    tw.logits + static_cast<size_t>(cur) * static_cast<size_t>(cfg.vocab_size),
+                                    nullptr, nullptr, nullptr,
+                                    tw.argmax_ids, nullptr,
+                                    cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                                    node_seed, step_id);
+                            }
                             y = impl_->read_argmax_one();
                         } else {
                             y = impl_->next_token(cur, opts, rng);
@@ -13200,6 +13510,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         }
                     } else if (impl_->use_ze_spec) {
                         verified = impl_->verify_tokens_ze(W, draft_ids.data(), opts, ze_seed, static_cast<uint64_t>(pos), accepted);
+                    } else if (from_suffix) {
+                        verified = impl_->verify_tokens_suffix_leviathan(W, draft_ids.data(), opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
                     } else {
                         verified = impl_->verify_tokens_leviathan(W, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
                     }
@@ -13282,7 +13594,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     cudaStreamSynchronize(impl_->ws[0].stream);
                     prof_tree_compact_s += (now_sec() - t2);
                 }
-                impl_->ingest_draft_taps(commit_n, pos);
+                if (W == Impl::kMaxDraft && commit_n <= Impl::kMaxDraft &&
+                    impl_->model.num_gpus == 1 && !impl_->prof_ops_active && !impl_->has_cpu_ffn &&
+                    condloop::draft_ring_cap_valid(impl_->draft_kv_ring_cap, impl_->draft_sw_win, impl_->max_ctx)) {
+                    impl_->ingest_draft_taps_16_graph(pos);
+                } else {
+                    impl_->ingest_draft_taps(commit_n, pos);
+                }
             } else if (W == Impl::kMaxDraft && commit_n <= Impl::kMaxDraft &&
                 impl_->model.num_gpus == 1 && !impl_->prof_ops_active && !impl_->has_cpu_ffn &&
                 ada_sm89::is_ada_sm89(impl_->ws[0].sm_major, impl_->ws[0].sm_minor) &&
@@ -13331,6 +13649,17 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             stats.drafts_offered += offer_cap;
             stats.drafts_accepted += retained_accepted;
+            if (impl_->use_spec_stats) {
+                if (run_tree_this_round) ++spec_metrics.tree_rounds;
+                else ++spec_metrics.linear_rounds;
+                if (from_suffix) spec_metrics.accepted_suffix += retained_accepted;
+                else spec_metrics.accepted_dflash += retained_accepted;
+                spec_metrics.fork_rescue_rounds += fork_rescued_this_round;
+                spec_metrics.fork_rescue_tokens += fork_bonus_this_round;
+                if (retained_accepted > spec_metrics.max_accept_streak) {
+                    spec_metrics.max_accept_streak = retained_accepted;
+                }
+            }
             if (suffix_active && !step_tokens.empty()) {
                 const int next_cur = (from_suffix && accepted >= 1 && sp.tentative_cursor >= 0)
                                          ? (sp.tentative_cursor + commit_n)
@@ -13414,8 +13743,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
                         ++accepted;
                     }
-                } else {
+                } else if (impl_->use_ze_spec) {
                     verified = impl_->verify_tokens_ze(W, draft_ids.data(), opts, ze_seed, static_cast<uint64_t>(pos), accepted);
+                } else {
+                    verified = impl_->verify_tokens_suffix_leviathan(W, draft_ids.data(), opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
                 }
             }
 
@@ -13442,6 +13773,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             stats.drafts_offered += offer_cap;
             stats.drafts_accepted += retained_accepted;
+            if (impl_->use_spec_stats) {
+                ++spec_metrics.linear_rounds;
+                spec_metrics.accepted_suffix += retained_accepted;
+                if (retained_accepted > spec_metrics.max_accept_streak) {
+                    spec_metrics.max_accept_streak = retained_accepted;
+                }
+            }
             const int next_cur = (accepted >= 1 && sp.tentative_cursor >= 0)
                                      ? (sp.tentative_cursor + commit_n)
                                      : -1;
@@ -13471,6 +13809,18 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     stats.tok_s = (stats.generated_tokens > 1 && stats.decode_s > 0.0)
                       ? static_cast<double>(stats.generated_tokens - 1) / stats.decode_s
                       : 0.0;
+
+    if (impl_->use_spec_stats) {
+        spec_metrics.generated_tokens = stats.generated_tokens;
+        spec_metrics.rounds = stats.rounds;
+        spec_metrics.suffix_rounds = stats.suffix_rounds;
+        spec_metrics.drafts_offered = stats.drafts_offered;
+        spec_metrics.accepted_total = stats.drafts_accepted;
+        spec_metrics.ttft_ms = (t_dec_start - t_start) * 1000.0;
+        spec_metrics.tok_per_s = stats.tok_s;
+        const char* mlabel = greedy_fast ? "greedy" : (impl_->use_ze_spec ? "ze" : "sampled");
+        std::fprintf(stderr, "[SPEC_STATS] %s\n", spec_metrics.to_json(mlabel).c_str());
+    }
 
     if (did_prof_ops && stats.rounds > 1) {
         const double r = static_cast<double>(stats.rounds - 1);

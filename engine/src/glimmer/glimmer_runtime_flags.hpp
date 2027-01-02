@@ -336,6 +336,7 @@ struct GlimmerRuntimeFlags {
     float df2_tau_ramp = 0.0f;                              // GLIMMER_DF2_TAU_RAMP [0.0, 1.0]
     bool df2_adaptive = false;                              // GLIMMER_DF2_ADAPTIVE
     bool suffix_strict = true;                              // GLIMMER_SUFFIX_STRICT
+    bool spec_stats = false;                                // GLIMMER_SPEC_STATS (opt-in JSON on stderr)
 
     constexpr bool ze_spec() const noexcept {
         return spec_mode == SpecMode::Ze;
@@ -517,6 +518,7 @@ struct GlimmerRuntimeFlags {
         f.df2_tau_ramp = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_TAU_RAMP"), 0.0, 0.0));
         f.df2_adaptive = parse_env_bool(lookup("GLIMMER_DF2_ADAPTIVE"), false);
         f.suffix_strict = parse_env_bool(lookup("GLIMMER_SUFFIX_STRICT"), true);
+        f.spec_stats = parse_env_bool(lookup("GLIMMER_SPEC_STATS"), false);
 
         f.normalize();
         return f;

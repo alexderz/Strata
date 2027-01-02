@@ -6,9 +6,12 @@
 // can verify invariants identically across backends.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace strata::glimmer {
@@ -16,6 +19,17 @@ namespace strata::glimmer {
 inline constexpr int kTreeMaxW = 16;
 inline constexpr int kTreeMaxRows = 15;
 inline constexpr int kTreeTopK = 16;
+
+// Fixed-size POD carrying optional SuffixDrafter root & depth-1 branch grafts into Tree-16 selection.
+// Kept <= 128 bytes so async H2D fits in a single pinned DMA alongside anchor upload.
+struct TreeSuffixGrafts {
+    int32_t root_len = 0;         // 0..4 root continuation tokens after anchor
+    int32_t n_branches = 0;       // 0..2 depth-1 runner-up branch grafts from peek_branch_grafts
+    int32_t max_grafts = 0;       // 0..3 max low-probability tail leaves eligible for grafting
+    int32_t pad0 = 0;
+    int32_t root_toks[4] = {};
+    int32_t branch_packed[12] = {}; // 2 x {trigger_tok, cont_len(1..4), c0, c1, c2, c3}
+};
 
 // Fixed-size POD mapping compacted output positions 0..commit_n-1 to tree node indices.
 // Passed by value into compaction CUDA kernels (zero H2D latency).
@@ -360,5 +374,247 @@ inline int verify_tree_greedy(
     out_idx.commit_n = accepted + 1;
     return accepted;
 }
+
+// Compute per-node primary child slot (smallest v > u with parent[v] == u, or -1 for leaves).
+// Because best-first tree construction inserts higher-probability children first, the smallest
+// child index is always the argmax-first primary branch for one-hot Leviathan verification.
+inline void compute_tree_primary_slots(
+    const int32_t* tree_parent,
+    int W,
+    int32_t* out_primary_slot) noexcept {
+    const int lim = std::min(W, kTreeMaxW);
+    for (int u = 0; u < lim; ++u) {
+        int32_t prim = -1;
+        if (tree_parent[u] != -2) {
+            for (int v = u + 1; v < lim; ++v) {
+                if (tree_parent[v] == u) {
+                    prim = v;
+                    break;
+                }
+            }
+        }
+        out_primary_slot[u] = prim;
+    }
+}
+
+// Graft optional SuffixDrafter root and depth-1 branch echoes into unused pad slots or low-prob
+// tail leaves (< 0.35f) of a best-first 16-node DFlash tree. Strictly preserves topological order
+// (parent[s] < s), ancestor bitmasks, depth <= 15, and unique sibling tokens per parent.
+// Matches GPU dflash_apply_tree_suffix_grafts bit-for-bit.
+inline void cpu_apply_tree_suffix_grafts(
+    DFlashTreePlan& plan,
+    int vocab,
+    const TreeSuffixGrafts& g) noexcept {
+    int budget = std::max(0, std::min(3, g.max_grafts));
+    if (budget <= 0 || vocab <= 0) return;
+
+    uint16_t protected_mask = 1u; // bit 0 = root
+    auto try_chain = [&](int start_cur, const int32_t* toks, int len) {
+        if (start_cur < 0 || start_cur >= kTreeMaxW || plan.parent[start_cur] == -2) return;
+        int cur = start_cur;
+        int idx = 0;
+        while (idx < len) {
+            const int32_t want = toks[idx];
+            if (want < 0 || want >= vocab) return;
+            int found = -1;
+            for (int v = cur + 1; v < kTreeMaxW; ++v) {
+                if (plan.parent[v] == cur && plan.token_ids[v] == want) {
+                    found = v;
+                    break;
+                }
+            }
+            if (found < 0) break;
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << found));
+            cur = found;
+            ++idx;
+        }
+        int valid_rem = 0;
+        while (idx + valid_rem < len && valid_rem < budget &&
+               plan.depth[cur] + valid_rem < kTreeMaxRows) {
+            const int32_t want = toks[idx + valid_rem];
+            if (want < 0 || want >= vocab) break;
+            ++valid_rem;
+        }
+        if (valid_rem <= 0) return;
+
+        uint16_t chosen_mask = 0u;
+        int picked = 0;
+        for (int s = kTreeMaxW - 1; s > cur && picked < valid_rem; --s) {
+            if (((protected_mask >> s) & 1u) != 0u) continue;
+            bool ok = (plan.parent[s] == -2);
+            if (!ok && plan.node_prob[s] < 0.35f) {
+                bool has_live_child = false;
+                for (int j = s + 1; j < kTreeMaxW; ++j) {
+                    if (plan.parent[j] == s && (((chosen_mask >> j) & 1u) == 0u)) {
+                        has_live_child = true;
+                        break;
+                    }
+                }
+                ok = !has_live_child;
+            }
+            if (ok) {
+                chosen_mask = static_cast<uint16_t>(chosen_mask | (uint16_t(1u) << s));
+                ++picked;
+            }
+        }
+        if (picked <= 0) return;
+
+        for (int s = cur + 1; s < kTreeMaxW && idx < len && budget > 0; ++s) {
+            if (((chosen_mask >> s) & 1u) == 0u) continue;
+            const int32_t want = toks[idx];
+            plan.token_ids[s] = want;
+            plan.parent[s] = cur;
+            plan.depth[s] = plan.depth[cur] + 1;
+            plan.attn_mask[s] = static_cast<uint16_t>(plan.attn_mask[cur] | (uint16_t(1u) << s));
+            plan.node_prob[s] = 0.35f;
+            plan.cand_idx[s] = -1;
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << s));
+            if (s + 1 > plan.count) plan.count = s + 1;
+            cur = s;
+            ++idx;
+            --budget;
+        }
+    };
+
+    const int rlen = std::max(0, std::min(4, g.root_len));
+    if (rlen > 0) {
+        try_chain(0, g.root_toks, rlen);
+    }
+    const int nbr = std::max(0, std::min(2, g.n_branches));
+    for (int b = 0; b < nbr && budget > 0; ++b) {
+        const int32_t trig = g.branch_packed[b * 6 + 0];
+        const int clen = std::max(0, std::min(4, g.branch_packed[b * 6 + 1]));
+        if (trig < 0 || trig >= vocab || clen <= 0) continue;
+        int d1 = -1;
+        for (int v = 1; v < kTreeMaxW; ++v) {
+            if (plan.parent[v] == 0 && plan.token_ids[v] == trig) {
+                d1 = v;
+                break;
+            }
+        }
+        if (d1 > 0) {
+            protected_mask = static_cast<uint16_t>(protected_mask | (uint16_t(1u) << d1));
+            try_chain(d1, &g.branch_packed[b * 6 + 2], clen);
+        }
+    }
+}
+
+struct TreeLeviathanWalkResult {
+    int accepted = 0;
+    int fork_rescued = 0;      // 1 if walk rescued at least once via a non-primary sibling branch
+    int fork_bonus_tokens = 0; // accepted draft tokens gained at/after the first fork rescue
+    TreeCompactIndices compact{};
+};
+
+// Lossless multi-branch Leviathan tree walk consuming per-node outputs of `k_verify_leviathan`
+// in one-hot primary-child mode (`q(tree_toks[primary_slot[u]]) = 1.0`).
+// At node `cur`:
+//   - Emits `y = node_verified_ids[cur]` (exact target marginal distribution `p_cur`).
+//   - If `node_primary_accept[cur]` is non-zero and `primary_slot[cur]` is in `[cur+1, W)`,
+//     advances along the primary child (exact probability `p_cur(tok_primary)`).
+//   - Otherwise (`y` was drawn from exact residual `p_cur(t)/(1 - p_cur(tok_primary))` for `t != tok_primary`,
+//     or directly from `p_cur` at leaves), scans sibling children `v > cur` with `parent[v] == cur`
+//     and `tree_toks[v] == y`: if matched, rescues losslessly into subtree `v` (exact probability
+//     `(1 - p_cur(tok_primary)) * p_cur(y)/(1 - p_cur(tok_primary)) = p_cur(y)`).
+//   - Total acceptance probability at every node `cur` equals the exact theoretical upper bound
+//     `sum_{v child of cur} p_cur(tree_toks[v])` with zero distribution distortion.
+inline TreeLeviathanWalkResult verify_tree_leviathan_walk(
+    const int32_t* tree_toks,
+    const int32_t* tree_parent,
+    const int32_t* tree_primary_slot,
+    const int32_t* node_verified_ids,
+    const int32_t* node_primary_accept,
+    int W,
+    int32_t* out_verified_tokens) noexcept {
+    TreeLeviathanWalkResult res{};
+    int cur = 0;
+    bool rescued_any = false;
+    res.compact.src[0] = 0;
+    out_verified_tokens[0] = node_verified_ids[0];
+    while (true) {
+        const int32_t y = node_verified_ids[cur];
+        int match = -1;
+        bool is_fork = false;
+        const int32_t prim = tree_primary_slot ? tree_primary_slot[cur] : -1;
+        if (node_primary_accept && node_primary_accept[cur] != 0 &&
+            prim > cur && prim < W && tree_parent[prim] == cur && tree_toks[prim] == y) {
+            match = prim;
+        } else {
+            for (int v = cur + 1; v < W; ++v) {
+                if (tree_parent[v] == cur && tree_toks[v] == y) {
+                    match = v;
+                    is_fork = (prim >= 0 && v != prim);
+                    break;
+                }
+            }
+        }
+        if (match < 0) break;
+        if (is_fork) rescued_any = true;
+        ++res.accepted;
+        if (rescued_any) ++res.fork_bonus_tokens;
+        res.compact.src[res.accepted] = static_cast<int8_t>(match);
+        out_verified_tokens[res.accepted] = node_verified_ids[match];
+        cur = match;
+    }
+    res.fork_rescued = rescued_any ? 1 : 0;
+    res.compact.commit_n = res.accepted + 1;
+    return res;
+}
+
+// Opt-in zero-hot-path-overhead speculative metrics (`GLIMMER_SPEC_STATS=1`).
+struct SpecTreeRunMetrics {
+    int64_t rounds = 0;
+    int64_t linear_rounds = 0;
+    int64_t tree_rounds = 0;
+    int64_t cond_loop_rounds = 0;
+    int64_t suffix_rounds = 0;
+    int64_t drafts_offered = 0;
+    int64_t accepted_total = 0;
+    int64_t accepted_dflash = 0;
+    int64_t accepted_suffix = 0;
+    int64_t fork_rescue_rounds = 0;
+    int64_t fork_rescue_tokens = 0;
+    int max_accept_streak = 0;
+    double ttft_ms = 0.0;
+    double tok_per_s = 0.0;
+    int generated_tokens = 0;
+
+    inline std::string to_json(const char* mode_label) const {
+        const double mean_acc = (rounds > 0)
+                                    ? (static_cast<double>(accepted_total) / static_cast<double>(rounds))
+                                    : 0.0;
+        const double acc_rate = (drafts_offered > 0)
+                                    ? (static_cast<double>(accepted_total) / static_cast<double>(drafts_offered))
+                                    : 0.0;
+        char buf[640];
+        std::snprintf(
+            buf, sizeof(buf),
+            "{\"mode\":\"%s\",\"generated\":%d,\"rounds\":%lld,\"linear_rounds\":%lld,"
+            "\"tree_rounds\":%lld,\"cond_loop_rounds\":%lld,\"suffix_rounds\":%lld,"
+            "\"drafts_offered\":%lld,\"accepted_total\":%lld,\"accepted_dflash\":%lld,"
+            "\"accepted_suffix\":%lld,\"fork_rescue_rounds\":%lld,\"fork_rescue_tokens\":%lld,"
+            "\"max_accept_streak\":%d,\"mean_accept_per_round\":%.3f,\"accept_rate\":%.4f,"
+            "\"ttft_ms\":%.2f,\"tok_per_s\":%.2f}",
+            mode_label ? mode_label : "unknown",
+            generated_tokens,
+            static_cast<long long>(rounds),
+            static_cast<long long>(linear_rounds),
+            static_cast<long long>(tree_rounds),
+            static_cast<long long>(cond_loop_rounds),
+            static_cast<long long>(suffix_rounds),
+            static_cast<long long>(drafts_offered),
+            static_cast<long long>(accepted_total),
+            static_cast<long long>(accepted_dflash),
+            static_cast<long long>(accepted_suffix),
+            static_cast<long long>(fork_rescue_rounds),
+            static_cast<long long>(fork_rescue_tokens),
+            max_accept_streak,
+            mean_acc,
+            acc_rate,
+            ttft_ms,
+            tok_per_s);
+        return std::string(buf);
+    }
+};
 
 } // namespace strata::glimmer
